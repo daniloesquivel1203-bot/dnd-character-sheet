@@ -1,6 +1,6 @@
 // Offline cache. Bump VERSION whenever app files change so phones pick up the update.
-const VERSION = 'dnd-sheet-v2';
-const FILES = ['./', 'index.html', 'style.css', 'app.js', 'data/srd.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png'];
+const VERSION = 'dnd-sheet-v4';
+const FILES = ['./', 'index.html', 'style.css', 'app.js', 'data/srd.js', 'data/subclasses.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png'];
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(VERSION).then(c => c.addAll(FILES)).then(() => self.skipWaiting()));
