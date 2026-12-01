@@ -100,3 +100,7 @@ details summary { padding: 10px 0; cursor: pointer; }
 .caster { padding: 6px 0; border-bottom: 1px solid var(--line); } .caster:last-child { border-bottom: 0; }
 .caster .stat, .caster .rollable { flex: 1; }
 .pip.pact { border-color: #5b3a8c; } .pip.pact.on { background: #5b3a8c; }
+.trk { padding: 8px 0; border-bottom: 1px solid var(--line); }
+.trk .row { margin-top: 4px; }
+.trkcount { min-width: 64px; text-align: center; font-size: 18px; }
+.grid-trk { display: grid; grid-template-columns: 1fr 70px 110px; gap: 8px; align-items: end; }

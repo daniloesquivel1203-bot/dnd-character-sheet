@@ -46,6 +46,7 @@ function newCharacter() {
     attacks: [], items: [], coins: { cp: 0, sp: 0, ep: 0, gp: 0, pp: 0 },
     spell: { override: false, slotsMax: [0, 0, 0, 0, 0, 0, 0, 0, 0], slotsUsed: [0, 0, 0, 0, 0, 0, 0, 0, 0], pactUsed: 0, list: [] },
     backstory: '', personality: '', proficiencies: '', features: '', notes: '',
+    trackers: [], trackerUsed: {}, // custom limited-use features; used counts of automatic ones
     log: [],
   };
 }
@@ -84,8 +85,48 @@ const className = c => c.classes.map(k => kName(k) + (c.classes.length > 1 ? ' '
 const subclasses = c => c.classes.map(k => k.subclass).filter(Boolean).join(', ');
 const hitDie = k => (srdClass(k) ? srdClass(k).hitDie : (Number(k.hitDie) || 8));
 const SRD_CASTER = { bard: 'full', cleric: 'full', druid: 'full', sorcerer: 'full', wizard: 'full', paladin: 'half', ranger: 'half', warlock: 'pact' };
-const casterType = k => k.caster || SRD_CASTER[k.cls] || 'none';
-const kCastAbility = k => k.castAbility || (srdClass(k) && srdClass(k).castAbility) || (casterType(k) !== 'none' ? 'int' : '');
+const SUB_LIST = window.SUBCLASS_LIST || {}, SUB_FEAT = window.SUBCLASS_FEATURES || {}, CLASS_TRK = window.CLASS_TRACKERS || {};
+const subFeat = k => SUB_FEAT[`${k.cls}:${k.subclass}`] || {};
+const kChoice = k => { const ch = subFeat(k).choice; return ch ? (ch.options.includes(k.choice) ? k.choice : ch.options[0]) : ''; };
+const casterType = k => k.caster || subFeat(k).caster || SRD_CASTER[k.cls] || 'none';
+const kCastAbility = k => k.castAbility || subFeat(k).castAbility || (srdClass(k) && srdClass(k).castAbility) || (casterType(k) !== 'none' ? 'int' : '');
+
+// Spells a subclass gives automatically (always known / prepared) at the current class levels
+function grantedSpells(c) {
+  const out = [], seen = new Set();
+  c.classes.forEach((k, ci) => (subFeat(k).spells || []).forEach(([lv, n, group]) => {
+    if (clampLevel(k.level) < lv || seen.has(n)) return;
+    seen.add(n);
+    out.push({ n, group: group || '', src: k.subclass, ci, l: (window.EXTRA_SPELL_LEVELS || {})[n] });
+  }));
+  return out;
+}
+const expandedSpells = c => new Set(c.classes.flatMap(k => subFeat(k).expanded || []));
+
+// Limited-use features: class resources + subclass features (automatic) and the player's own (custom)
+function trackers(c) {
+  const list = [];
+  const val = (v, L) => (typeof v === 'function' ? v(L, c) : v);
+  c.classes.forEach((k, ci) => {
+    const L = clampLevel(k.level);
+    const add = (t, prefix, src) => {
+      if (L < (t.lvl || 1)) return;
+      const key = `${prefix}${ci}:${t.n}`, max = Math.max(0, val(t.max, L));
+      if (!max) return;
+      list.push({ key, n: t.n, src, max, reset: val(t.reset, L), used: Math.min(max, c.trackerUsed[key] || 0) });
+    };
+    (CLASS_TRK[k.cls] || []).forEach(t => add(t, 'c', kName(k)));
+    (subFeat(k).trackers || []).forEach(t => add(t, 's', k.subclass));
+  });
+  c.trackers.forEach((t, j) => list.push({ key: 'm' + j, n: t.n || 'Unnamed', src: '', max: Math.max(0, Number(t.max) || 0), reset: t.reset, used: Math.min(Number(t.max) || 0, t.used || 0), custom: j }));
+  return list;
+}
+function setTrackerUsed(c, key, used) {
+  if (key[0] === 'm') c.trackers[key.slice(1)].used = used; else c.trackerUsed[key] = used;
+}
+function resetTrackers(c, kind) {
+  trackers(c).forEach(t => { if (kind === 'long' || t.reset === 'short') setTrackerUsed(c, t.key, 0); });
+}
 const casters = c => c.classes.filter(k => casterType(k) !== 'none');
 const saveBonus = (c, a) => mod(c.abilities[a]) + (c.saveProf[a] ? prof(c) : 0);
 const skillBonus = (c, key) => {
@@ -300,7 +341,7 @@ const TAB_RENDER = {
     const casterOpts = (k) => [['', 'Default'], ['none', 'Not a spellcaster'], ['full', 'Full caster'], ['half', 'Half caster'], ['third', 'Third caster (EK / AT style)'], ['pact', 'Pact magic (Warlock style)']]
       .filter(([v]) => v || srdClass(k)).map(([v, l]) => `<option value="${v}" ${k.caster === v ? 'selected' : ''}>${l}</option>`).join('');
     const classCards = c.classes.map((k, i) => {
-      const cd = srdClass(k); const subs = cd ? cd.subclasses : [];
+      const cd = srdClass(k);
       const classOpts = Object.entries(SRD.classes).map(([key, v]) => `<option value="${key}" ${k.cls === key ? 'selected' : ''}>${v.name}</option>`).join('')
         + `<option value="custom" ${!cd ? 'selected' : ''}>Other / homebrew…</option>`;
       return `
@@ -308,8 +349,7 @@ const TAB_RENDER = {
           <label>Class <select data-bind="classes.${i}.cls" data-rerender>${classOpts}</select></label>
           <label>Level <input type="number" inputmode="numeric" min="1" max="20" data-bind="classes.${i}.level" value="${esc(k.level)}" data-rerender></label>
           ${!cd ? `<label>Class name ${inp(`classes.${i}.clsName`, { ph: 'e.g. Artificer' })}</label><label>Hit die (d#) ${inp(`classes.${i}.hitDie`, { type: 'number' })}</label>` : ''}
-          <label class="span2">Subclass ${inp(`classes.${i}.subclass`, { attrs: `list="subclass-list-${i}"`, ph: subs.length ? 'SRD: ' + subs.join(', ') + ' — or type any' : 'Type your subclass' })}</label>
-          <datalist id="subclass-list-${i}">${subs.map(x => `<option value="${esc(x)}">`).join('')}</datalist>
+          ${subclassPicker(c, k, i)}
           <label>Spellcasting <select data-bind="classes.${i}.caster" data-rerender>${casterOpts(k)}</select></label>
           ${casterType(k) !== 'none' ? `<label>Casting ability <select data-bind="classes.${i}.castAbility" data-rerender>
             <option value="">${cd && cd.castAbility ? 'Default (' + cd.castAbility.toUpperCase() + ')' : 'Default (INT)'}</option>
@@ -326,7 +366,7 @@ const TAB_RENDER = {
         ${total > 20 ? '<p class="small" style="color:#b3261e">Class levels add up to more than 20.</p>' : ''}
         ${classCards}
         <button class="small" data-act="add-class">+ Add another class (multiclass)</button>
-        <p class="muted small">Fighter or Rogue with a spellcasting subclass (Eldritch Knight, Arcane Trickster)? Set Spellcasting to "Third caster".</p>
+        <p class="muted small">Subclasses marked ✦ fill in their spells and limited-use features for you. Eldritch Knight and Arcane Trickster become spellcasters automatically.</p>
       </section>
       <section class="card grid2">
         <label>Race / species ${inp('race')}</label>
@@ -393,6 +433,7 @@ const TAB_RENDER = {
         <label>Current <input type="number" inputmode="numeric" data-bind="hp.cur" value="${esc(c.hp.cur)}" data-rerender></label>
         <label>Temp <input type="number" inputmode="numeric" data-bind="hp.temp" value="${esc(c.hp.temp)}" data-rerender></label>
       </section>
+      ${renderTrackers(c)}
       <section class="card">
         <h3>Hit dice</h3>
         ${c.classes.map((k, i) => `<div class="row"><span>${esc(kName(k))} d${hitDie(k)}: <b data-calc="hd:${i}">${CALC.hd(c, i)}</b> left</span>
@@ -409,7 +450,7 @@ const TAB_RENDER = {
         <button data-act="short-rest">Short rest</button>
         <button class="primary" data-act="long-rest">Long rest</button>
       </section>
-      <p class="muted small">Long rest: full HP, temp HP cleared, all spell slots back, regain half your hit dice. Short rest: Warlock pact slots back; spend hit dice above to heal.</p>`;
+      <p class="muted small">Long rest: full HP, temp HP cleared, all spell slots and limited-use features back, regain half your hit dice. Short rest: Warlock pact slots and short-rest features back; spend hit dice above to heal.</p>`;
   },
 
   rolls(c) {
@@ -505,10 +546,10 @@ const TAB_RENDER = {
     }).join('');
 
     const byLevel = {};
-    c.spell.list.forEach((s, i) => { const d = spellData(s); (byLevel[d.l] = byLevel[d.l] || []).push([s, d, i]); });
+    spellEntries(c).forEach(e => (byLevel[e.d.l] = byLevel[e.d.l] || []).push(e));
     const lists = Object.keys(byLevel).sort((a, b) => a - b).map(l => `
       <h3 class="sect">${l == 0 ? 'Cantrips' : 'Level ' + l}</h3>
-      <ul class="spells">${byLevel[l].map(([s, d, i]) => renderSpell(c, s, d, i, max, pact)).join('')}</ul>`).join('');
+      <ul class="spells">${byLevel[l].map(e => renderSpell(c, e, max, pact)).join('')}</ul>`).join('');
 
     return `
       ${rollModeBar()}
@@ -559,41 +600,112 @@ function spellData(s) {
   if (!s.custom && SPELL_BY_NAME[s.n]) return SPELL_BY_NAME[s.n];
   return { n: s.n, l: Number(s.l) || 0, s: s.s || '', t: s.t || '', r: s.r || '', c: s.c || '', d: s.d || '', desc: s.desc || '', hl: '', conc: !!s.conc, rit: false, cl: [] };
 }
-function renderSpell(c, s, d, i, max, pact) {
-  const open = view.openSpell === i;
-  const tags = [d.s, d.conc ? 'Concentration' : '', d.rit ? 'Ritual' : ''].filter(Boolean).join(' · ');
+// Everything in the spell list: the player's own spells (key u<index>) plus subclass spells (key g<index>)
+function spellEntries(c) {
+  const own = c.spell.list.map((s, i) => ({ key: 'u' + i, s, d: spellData(s), idx: i }));
+  const mine = new Set(c.spell.list.map(s => s.n));
+  const granted = grantedSpells(c).filter(g => !mine.has(g.n))
+    .map((g, j) => ({ key: 'g' + j, s: { n: g.n, prep: true, custom: !SPELL_BY_NAME[g.n], l: g.l }, d: spellData({ n: g.n, custom: !SPELL_BY_NAME[g.n], l: g.l }), g }));
+  return [...own, ...granted];
+}
+const entryByKey = (c, key) => spellEntries(c).find(e => e.key === key);
+// A subclass free cast that applies to this spell (e.g. Lunar Sorcery's phase spell), if any uses are left
+function freeCastFor(c, e) {
+  if (!e.g) return null;
+  const k = c.classes[e.g.ci], f = subFeat(k).freeCast;
+  if (!f || e.d.l < 1 || e.d.l > f.maxLevel || (f.matchChoice && e.g.group !== kChoice(k))) return null;
+  const t = trackers(c).find(t => t.key === `s${e.g.ci}:${subFeat(k).trackers[f.tracker].n}`);
+  return t ? { t, left: t.max - t.used } : null;
+}
+function renderSpell(c, e, max, pact) {
+  const { s, d, key, g } = e;
+  const open = view.openSpell === key;
+  const tags = [g ? `${g.src}${g.group ? ' · ' + g.group : ''} (always prepared)` : '', d.s, d.conc ? 'Concentration' : '', d.rit ? 'Ritual' : ''].filter(Boolean).join(' · ');
   let cast = '';
   if (open && d.l > 0) {
     const opts = max.map((m, li) => ({ li, left: m - Math.min(c.spell.slotsUsed[li] || 0, m) }))
       .filter(o => o.li + 1 >= d.l && o.left > 0);
     const pactLeft = pact.count - Math.min(c.spell.pactUsed || 0, pact.count);
     const pactBtn = pact.count && pact.level >= d.l && pactLeft > 0
-      ? `<button class="primary small" data-cast-pact="${i}">Cast with pact slot (Lv ${pact.level}, ${pactLeft} left)</button>` : '';
-    cast = opts.length || pactBtn
-      ? `<div class="row">${opts.map(o => `<button class="primary small" data-cast="${i}:${o.li}">Cast at Lv ${o.li + 1} (${o.left} left)</button>`).join('')}${pactBtn}</div>`
+      ? `<button class="primary small" data-cast-pact="${key}">Cast with pact slot (Lv ${pact.level}, ${pactLeft} left)</button>` : '';
+    const free = freeCastFor(c, e);
+    const freeBtn = free && free.left > 0 ? `<button class="primary small" data-free-cast="${key}">Cast free: ${esc(free.t.n)} (${free.left} left)</button>` : '';
+    cast = opts.length || pactBtn || freeBtn
+      ? `<div class="row">${freeBtn}${opts.map(o => `<button class="primary small" data-cast="${key}:${o.li}">Cast at Lv ${o.li + 1} (${o.left} left)</button>`).join('')}${pactBtn}</div>`
       : '<p class="muted small">No slots left for this spell.</p>';
   }
+  const noText = !d.desc && !s.custom;
   return `
     <li class="spell ${s.prep ? 'prep' : ''}">
       <div class="spellhead">
-        ${d.l > 0 ? `<label class="chk" title="Prepared"><input type="checkbox" data-bind="spell.list.${i}.prep" ${s.prep ? 'checked' : ''}> Prep</label>` : ''}
-        <button class="spellname" data-toggle-spell="${i}"><b>${esc(d.n)}</b><small>${esc(tags)}</small></button>
+        ${d.l > 0 && !g ? `<label class="chk" title="Prepared"><input type="checkbox" data-bind="spell.list.${e.idx}.prep" ${s.prep ? 'checked' : ''}> Prep</label>` : ''}
+        <button class="spellname" data-toggle-spell="${key}"><b>${esc(d.n)}</b><small>${esc(tags)}</small></button>
       </div>
       ${open ? `<div class="spellbody">
-        <p class="small"><b>Casting time:</b> ${esc(d.t)} · <b>Range:</b> ${esc(d.r)} · <b>Duration:</b> ${esc(d.d)}<br><b>Components:</b> ${esc(d.c)}</p>
-        ${s.custom ? `<textarea data-bind="spell.list.${i}.desc" rows="4" placeholder="Description">${esc(s.desc)}</textarea>` : `<div class="desc">${esc(d.desc)}${d.hl ? `\n\n<b>At higher levels.</b> ${esc(d.hl)}` : ''}</div>`}
+        ${d.t ? `<p class="small"><b>Casting time:</b> ${esc(d.t)} · <b>Range:</b> ${esc(d.r)} · <b>Duration:</b> ${esc(d.d)}<br><b>Components:</b> ${esc(d.c)}</p>` : ''}
+        ${g && !SPELL_BY_NAME[g.n] ? '<p class="muted small">Not in the free rules, so see your book for the details.</p>'
+          : s.custom ? `<textarea data-bind="spell.list.${e.idx}.desc" rows="4" placeholder="Description">${esc(s.desc)}</textarea>`
+          : `<div class="desc">${esc(d.desc)}${d.hl ? `\n\n<b>At higher levels.</b> ${esc(d.hl)}` : ''}</div>`}
         ${cast}
-        <div class="row"><button class="danger small" data-del-spell="${i}">Remove spell</button></div>
+        ${g ? '' : `<div class="row"><button class="danger small" data-del-spell="${e.idx}">Remove spell</button></div>`}
       </div>` : ''}
     </li>`;
 }
+function subclassPicker(c, k, i) {
+  const list = SUB_LIST[k.cls];
+  const f = subFeat(k);
+  let html;
+  if (!list) html = `<label class="span2">Subclass ${inp(`classes.${i}.subclass`, { ph: 'Type your subclass' })}</label>`;
+  else {
+    const inList = list.some(([n]) => n === k.subclass);
+    const other = !inList && (k.subclass || k.subOther);
+    const opt = (v, label, sel) => `<option value="${esc(v)}" ${sel ? 'selected' : ''}>${esc(label)}</option>`;
+    html = `<label class="span2">Subclass <select data-subsel="${i}">
+        ${opt('', '— None yet —', !k.subclass && !other)}
+        ${list.map(([n, b]) => opt(n, `${n}${SUB_FEAT[`${k.cls}:${n}`] ? ' ✦' : ''} (${(window.BOOKS || {})[b] || b})`, n === k.subclass)).join('')}
+        ${opt('__other', 'Other / homebrew…', other)}
+      </select></label>
+      ${other ? `<label class="span2">Subclass name ${inp(`classes.${i}.subclass`, { ph: 'Type your subclass' })}</label>` : ''}`;
+  }
+  const bits = [];
+  const sp = (f.spells || []).filter(([lv]) => clampLevel(k.level) >= lv).length;
+  if (sp) bits.push(`${sp} spell${sp > 1 ? 's' : ''} added to your spell list`);
+  if (f.expanded) bits.push('expanded spells show up in the spell search');
+  if (f.trackers) bits.push(`${f.trackers.map(t => t.n).join(', ')} tracked on the HP tab`);
+  if (f.caster) bits.push(`${f.caster} caster`);
+  if (f.choice) html += `<label class="span2">${esc(f.choice.label)} <select data-bind="classes.${i}.choice" data-rerender>
+      ${f.choice.options.map(o => `<option ${kChoice(k) === o ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select></label>`;
+  if (bits.length) html += `<p class="span2 muted small">✦ ${esc(bits.join(' · '))}</p>`;
+  return html;
+}
+function renderTrackers(c) {
+  const list = trackers(c);
+  const rows = list.map(t => `
+    <div class="trk">
+      ${t.custom !== undefined
+        ? `<div class="grid-trk"><input data-bind="trackers.${t.custom}.n" value="${esc(c.trackers[t.custom].n)}" placeholder="Feature name">
+            <label>Max <input type="number" inputmode="numeric" data-bind="trackers.${t.custom}.max" value="${esc(c.trackers[t.custom].max)}" data-rerender></label>
+            <label>Resets <select data-bind="trackers.${t.custom}.reset" data-rerender>${['short', 'long'].map(r => `<option value="${r}" ${t.reset === r ? 'selected' : ''}>${r} rest</option>`).join('')}</select></label></div>`
+        : `<div><b>${esc(t.n)}</b> <small class="muted">${esc(t.src)} · per ${t.reset} rest</small></div>`}
+      <div class="row">
+        <button class="small" data-trk="${esc(t.key)}:-1" ${t.used >= t.max ? 'disabled' : ''}>Use</button>
+        <b class="trkcount">${t.max - t.used} / ${t.max}</b>
+        <button class="small" data-trk="${esc(t.key)}:1" ${t.used <= 0 ? 'disabled' : ''}>+1</button>
+        ${t.custom !== undefined ? `<button class="danger small" data-del-trk="${t.custom}">✕</button>` : ''}
+      </div>
+    </div>`).join('');
+  return `<section class="card"><h3>Limited-use features</h3>
+    ${rows || '<p class="muted small">Nothing to track yet.</p>'}
+    <button class="small" data-act="add-tracker">+ Add your own (feat, item charges…)</button></section>`;
+}
 function renderSpellAdd(c) {
   const q = view.spellSearch.trim().toLowerCase();
-  const myClasses = c.classes.map(k => k.cls).filter(k => SRD.classes[k]);
-  const have = new Set(c.spell.list.map(s => s.n));
+  const myClasses = [...new Set(c.classes.map(k => subFeat(k).spellList || k.cls).filter(k => SRD.classes[k]))];
+  const have = new Set([...c.spell.list.map(s => s.n), ...grantedSpells(c).map(g => g.n)]);
+  const expanded = expandedSpells(c);
   let results = [];
   if (q || view.spellClassOnly) {
-    results = SRD.spells.filter(s => (!q || s.n.toLowerCase().includes(q)) && (!view.spellClassOnly || !myClasses.length || s.cl.some(x => myClasses.includes(x))));
+    results = SRD.spells.filter(s => (!q || s.n.toLowerCase().includes(q)) && (!view.spellClassOnly || !myClasses.length || s.cl.some(x => myClasses.includes(x)) || expanded.has(s.n)));
   }
   const shown = results.slice(0, 60);
   return `
@@ -603,7 +715,7 @@ function renderSpellAdd(c) {
       ${myClasses.length ? `<label class="chk"><input type="checkbox" id="spell-classonly" ${view.spellClassOnly ? 'checked' : ''}> Only ${esc(myClasses.map(k => SRD.classes[k].name).join(' / '))} spells</label>` : ''}
       <ul class="results" id="spell-results">${shown.map(s => `
         <li><button data-add-spell="${esc(s.n)}" ${have.has(s.n) ? 'disabled' : ''}>${have.has(s.n) ? '✓' : '+'}</button>
-          <span>${esc(s.n)} <small>${s.l ? 'Lv ' + s.l : 'Cantrip'} · ${esc(s.s)}</small></span></li>`).join('')}
+          <span>${esc(s.n)} <small>${s.l ? 'Lv ' + s.l : 'Cantrip'} · ${esc(s.s)}${expanded.has(s.n) ? ' · expanded list' : ''}</small></span></li>`).join('')}
         ${results.length > shown.length ? `<li class="muted small">…${results.length - shown.length} more, type to narrow down</li>` : ''}
       </ul>
       <details><summary>Add a custom / non-SRD spell</summary>
@@ -646,6 +758,12 @@ $app.addEventListener('change', e => {
   if (t.id === 'spell-classonly') { view.spellClassOnly = t.checked; refreshSpellResults(); return; }
   if (t.dataset.act === 'import') return importFile(t.files[0]);
   if (!c) return;
+  if (t.dataset.subsel !== undefined) {
+    const k = c.classes[t.dataset.subsel];
+    if (t.value === '__other') { k.subOther = true; k.subclass = ''; } else { k.subOther = false; k.subclass = t.value; }
+    k.choice = ''; save(); render(); return;
+  }
+  if (/^classes\.\d+\.cls$/.test(t.dataset.bind || '')) { const k = c.classes[t.dataset.bind.split('.')[1]]; k.subclass = ''; k.subOther = false; k.choice = ''; }
   const lvMatch = /^classes\.(\d+)\.level$/.exec(t.dataset.bind || '');
   if (lvMatch) { const k = c.classes[lvMatch[1]]; k.level = clampLevel(t.value); k.hdUsed = Math.min(k.hdUsed, k.level); }
   if (t.dataset.bind === 'spell.override' && t.checked) c.spell.slotsMax = [...slotsMax({ ...c, spell: { ...c.spell, override: false } })];
@@ -686,11 +804,11 @@ $app.addEventListener('click', e => {
     c.spell.slotsUsed[li] = Math.max(0, Math.min(m, c.spell.slotsUsed[li]));
     save(); render(); return;
   }
-  if (d.toggleSpell) { const i = Number(d.toggleSpell); view.openSpell = view.openSpell === i ? null : i; render(); return; }
+  if (d.toggleSpell) { view.openSpell = view.openSpell === d.toggleSpell ? null : d.toggleSpell; render(); return; }
   if (d.cast) {
-    const [i, li] = d.cast.split(':').map(Number);
+    const [key, liS] = d.cast.split(':'); const li = Number(liS);
     c.spell.slotsUsed[li] = (c.spell.slotsUsed[li] || 0) + 1; save();
-    toast(`Cast ${spellData(c.spell.list[i]).n} using a level ${li + 1} slot`); render(); return;
+    toast(`Cast ${entryByKey(c, key).d.n} using a level ${li + 1} slot`); render(); return;
   }
   if (d.spendHd) {
     const k = c.classes[d.spendHd];
@@ -706,8 +824,20 @@ $app.addEventListener('click', e => {
   }
   if (d.castPact) {
     c.spell.pactUsed = (c.spell.pactUsed || 0) + 1; save();
-    toast(`Cast ${spellData(c.spell.list[d.castPact]).n} with a pact slot`); render(); return;
+    toast(`Cast ${entryByKey(c, d.castPact).d.n} with a pact slot`); render(); return;
   }
+  if (d.freeCast) {
+    const e = entryByKey(c, d.freeCast), f = freeCastFor(c, e);
+    if (f && f.left > 0) { setTrackerUsed(c, f.t.key, f.t.used + 1); save(); toast(`Cast ${e.d.n} free (${f.t.n})`); render(); }
+    return;
+  }
+  if (d.trk) {
+    const cut = d.trk.lastIndexOf(':'), key = d.trk.slice(0, cut), delta = Number(d.trk.slice(cut + 1));
+    const t = trackers(c).find(x => x.key === key);
+    if (t) { setTrackerUsed(c, key, Math.max(0, Math.min(t.max, t.used - delta))); save(); render(); }
+    return;
+  }
+  if (d.delTrk) { c.trackers.splice(d.delTrk, 1); save(); render(); return; }
   if (d.delSpell) { c.spell.list.splice(d.delSpell, 1); view.openSpell = null; save(); render(); return; }
   if (d.addSpell) { c.spell.list.push({ n: d.addSpell, prep: false }); save(); render(); return; }
 
@@ -719,6 +849,7 @@ $app.addEventListener('click', e => {
     case 'export-all': download(`dnd-characters-${new Date().toISOString().slice(0, 10)}.json`, { characters: db.characters }); break;
     case 'export-one': download(`${c.name.replace(/[^\w-]+/g, '_')}.json`, { characters: [c] }); break;
     case 'class-saves': ABILITIES.forEach(a => c.saveProf[a] = srdClass(c.classes[0]).saves.includes(a)); save(); render(); break;
+    case 'add-tracker': c.trackers.push({ n: '', max: 1, used: 0, reset: 'long' }); save(); render(); break;
     case 'add-class': c.classes.push(newClass('fighter')); save(); render(); break;
     case 'add-attack': c.attacks.push({ name: '', ability: 'str', prof: true, bonus: 0, dmg: '1d8', type: '', addMod: true }); save(); render(); break;
     case 'add-item': c.items.push({ name: '', qty: 1, weight: 0, notes: '', equipped: false }); save(); render();
@@ -736,15 +867,15 @@ $app.addEventListener('click', e => {
     }
     case 'death-reset': c.deathSaves = { s: 0, f: 0 }; save(); render(); break;
     case 'short-rest':
-      c.spell.pactUsed = 0;
+      c.spell.pactUsed = 0; resetTrackers(c, 'short');
       save(); render(); toast('Short rest taken' + (pactSlots(c).count ? ' — pact slots restored' : '')); break;
     case 'long-rest': {
       c.hp.cur = c.hp.max; c.hp.temp = 0; c.deathSaves = { s: 0, f: 0 };
-      c.spell.slotsUsed = [0, 0, 0, 0, 0, 0, 0, 0, 0]; c.spell.pactUsed = 0;
+      c.spell.slotsUsed = [0, 0, 0, 0, 0, 0, 0, 0, 0]; c.spell.pactUsed = 0; resetTrackers(c, 'long');
       // Regain spent hit dice up to half the character level, biggest dice first
       let regain = Math.max(1, Math.floor(totalLevel(c) / 2));
       [...c.classes].sort((a, b) => hitDie(b) - hitDie(a)).forEach(k => { const n = Math.min(k.hdUsed, regain); k.hdUsed -= n; regain -= n; });
-      save(); render(); toast('Long rest: HP, slots and hit dice restored'); break;
+      save(); render(); toast('Long rest: HP, slots, features and hit dice restored'); break;
     }
     case 'reset-slots': c.spell.slotsUsed = [0, 0, 0, 0, 0, 0, 0, 0, 0]; c.spell.pactUsed = 0; save(); render(); break;
     case 'add-custom-spell': {
