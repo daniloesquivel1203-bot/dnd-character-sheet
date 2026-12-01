@@ -16,6 +16,9 @@ const TABS = [['info', 'Info'], ['stats', 'Stats'], ['hp', 'HP'], ['rolls', 'Rol
 const STORE_KEY = 'dnd-sheet-v1';
 const SRD = window.SRD || { classes: {}, spells: [] };
 const SPELL_BY_NAME = Object.fromEntries(SRD.spells.map(s => [s.n, s]));
+const SPELL_BY_LOWER = Object.fromEntries(SRD.spells.map(s => [s.n.toLowerCase(), s]));
+const canonSpell = n => (SPELL_BY_LOWER[n.toLowerCase()] || {}).n || n; // "Meld into Stone" -> SRD's "Meld Into Stone"
+const extraLevel = n => (window.EXTRA_SPELL_LEVELS || {})[n];
 
 // ---------- storage ----------
 let db = load();
@@ -94,19 +97,28 @@ const kCastAbility = k => k.castAbility || subFeat(k).castAbility || (srdClass(k
 // Spells a subclass gives automatically (always known / prepared) at the current class levels
 function grantedSpells(c) {
   const out = [], seen = new Set();
-  c.classes.forEach((k, ci) => (subFeat(k).spells || []).forEach(([lv, n, group]) => {
-    if (clampLevel(k.level) < lv || seen.has(n)) return;
-    seen.add(n);
-    out.push({ n, group: group || '', src: k.subclass, ci, l: (window.EXTRA_SPELL_LEVELS || {})[n] });
-  }));
+  c.classes.forEach((k, ci) => {
+    const f = subFeat(k);
+    (f.spells || []).forEach(([lv, raw, group]) => {
+      const n = canonSpell(raw);
+      if (clampLevel(k.level) < lv || seen.has(n)) return;
+      if (f.spellsByChoice && group && group !== kChoice(k)) return;
+      seen.add(n);
+      out.push({ n, group: group || '', src: k.subclass, ci, l: extraLevel(raw) });
+    });
+  });
   return out;
 }
-const expandedSpells = c => new Set(c.classes.flatMap(k => subFeat(k).expanded || []));
+const expandedSpells = c => new Set(c.classes.flatMap(k => {
+  const f = subFeat(k);
+  return [...(f.expanded || []), ...((f.expandedByChoice || {})[kChoice(k)] || [])].map(canonSpell);
+}));
 
 // Limited-use features: class resources + subclass features (automatic) and the player's own (custom)
 function trackers(c) {
   const list = [];
-  const val = (v, L) => (typeof v === 'function' ? v(L, c) : v);
+  const helpers = { prof: prof(c), mod: a => mod(c.abilities[a]) };
+  const val = (v, L) => (typeof v === 'function' ? v(L, c, helpers) : v);
   c.classes.forEach((k, ci) => {
     const L = clampLevel(k.level);
     const add = (t, prefix, src) => {
@@ -613,7 +625,7 @@ const entryByKey = (c, key) => spellEntries(c).find(e => e.key === key);
 function freeCastFor(c, e) {
   if (!e.g) return null;
   const k = c.classes[e.g.ci], f = subFeat(k).freeCast;
-  if (!f || e.d.l < 1 || e.d.l > f.maxLevel || (f.matchChoice && e.g.group !== kChoice(k))) return null;
+  if (!f || e.d.l < 1 || e.d.l > f.maxLevel || (f.matchChoice && e.g.group !== kChoice(k)) || (f.group && e.g.group !== f.group)) return null;
   const t = trackers(c).find(t => t.key === `s${e.g.ci}:${subFeat(k).trackers[f.tracker].n}`);
   return t ? { t, left: t.max - t.used } : null;
 }
@@ -700,13 +712,19 @@ function renderTrackers(c) {
 }
 function renderSpellAdd(c) {
   const q = view.spellSearch.trim().toLowerCase();
-  const myClasses = [...new Set(c.classes.map(k => subFeat(k).spellList || k.cls).filter(k => SRD.classes[k]))];
+  // Class spell lists to search: each class's own, plus lists a subclass adds (e.g. Eldritch Knight -> wizard)
+  const myClasses = [...new Set(c.classes.flatMap(k => [k.cls, ...(subFeat(k).spellList || [])]))]
+    .filter(k => SRD.classes[k] && SRD.spells.some(s => s.cl.includes(k)));
   const have = new Set([...c.spell.list.map(s => s.n), ...grantedSpells(c).map(g => g.n)]);
   const expanded = expandedSpells(c);
   let results = [];
   if (q || view.spellClassOnly) {
     results = SRD.spells.filter(s => (!q || s.n.toLowerCase().includes(q)) && (!view.spellClassOnly || !myClasses.length || s.cl.some(x => myClasses.includes(x)) || expanded.has(s.n)));
   }
+  // Expanded-list spells that aren't in the free rules: offer them by name and level
+  const extraExpanded = [...expanded].filter(n => !SPELL_BY_NAME[n] && (!q || n.toLowerCase().includes(q)))
+    .map(n => ({ n, l: extraLevel(n) || 0, s: '', cl: [] }));
+  results = [...extraExpanded, ...results];
   const shown = results.slice(0, 60);
   return `
     <section class="card">
@@ -715,7 +733,7 @@ function renderSpellAdd(c) {
       ${myClasses.length ? `<label class="chk"><input type="checkbox" id="spell-classonly" ${view.spellClassOnly ? 'checked' : ''}> Only ${esc(myClasses.map(k => SRD.classes[k].name).join(' / '))} spells</label>` : ''}
       <ul class="results" id="spell-results">${shown.map(s => `
         <li><button data-add-spell="${esc(s.n)}" ${have.has(s.n) ? 'disabled' : ''}>${have.has(s.n) ? '✓' : '+'}</button>
-          <span>${esc(s.n)} <small>${s.l ? 'Lv ' + s.l : 'Cantrip'} · ${esc(s.s)}${expanded.has(s.n) ? ' · expanded list' : ''}</small></span></li>`).join('')}
+          <span>${esc(s.n)} <small>${esc([s.l ? 'Lv ' + s.l : 'Cantrip', s.s, expanded.has(s.n) ? 'expanded list' : ''].filter(Boolean).join(' · '))}</small></span></li>`).join('')}
         ${results.length > shown.length ? `<li class="muted small">…${results.length - shown.length} more, type to narrow down</li>` : ''}
       </ul>
       <details><summary>Add a custom / non-SRD spell</summary>
@@ -839,7 +857,11 @@ $app.addEventListener('click', e => {
   }
   if (d.delTrk) { c.trackers.splice(d.delTrk, 1); save(); render(); return; }
   if (d.delSpell) { c.spell.list.splice(d.delSpell, 1); view.openSpell = null; save(); render(); return; }
-  if (d.addSpell) { c.spell.list.push({ n: d.addSpell, prep: false }); save(); render(); return; }
+  if (d.addSpell) {
+    const n = d.addSpell;
+    c.spell.list.push(SPELL_BY_NAME[n] ? { n, prep: false } : { custom: true, n, l: extraLevel(n) || 0, prep: false });
+    save(); render(); return;
+  }
 
   switch (d.act) {
     case 'back': view.screen = 'list'; render(); break;
